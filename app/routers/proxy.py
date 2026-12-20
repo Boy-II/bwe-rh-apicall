@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import secrets
 from datetime import datetime, timezone
 
@@ -168,23 +169,37 @@ async def submit_workflow_task(
     req: SubmitWorkflowRequest, user_id: str = Depends(auth.require_user)
 ):
     """提交 workflow 任務。
-    端點依 instanceType 切換：
+    端點依卡片設定的 instanceType 切換：
       - default(24G) → POST /proxy/<api_key>
       - plus(48G)    → POST /proxy-plus/<api_key>
-    body: {workflowId, nodeInfoList, retainSeconds}
-    本地 ComfyUI 卡片（instance_type=comfyui）改送到工作站的 ComfyUI。
+      - comfyui      → 本地工作站 ComfyUI
+    卡片、workflowId、instanceType 一律以後端 cardId 查詢結果為準。
     """
-    card = await _comfy_card(req.cardId)
-    if card:
+    card = await _active_card(req.cardId)
+    if card["card_type"] != "workflow":
+        raise HTTPException(status_code=400, detail="此卡片不是 workflow 應用")
+    card_workflow_id = card["workflow_id"] or ""
+    if req.workflowId and req.workflowId != card_workflow_id:
+        raise HTTPException(status_code=400, detail="workflowId 與卡片設定不一致")
+    if (
+        "instanceType" in req.model_fields_set
+        and req.instanceType != card["instance_type"]
+    ):
+        raise HTTPException(status_code=400, detail="instanceType 與卡片設定不一致")
+
+    if card["instance_type"] == "comfyui":
         return await _submit_comfy(card, req, user_id)
+    if card["instance_type"] not in ("default", "plus"):
+        raise HTTPException(status_code=400, detail="卡片 instanceType 無效")
+    if not card_workflow_id:
+        raise HTTPException(status_code=400, detail="卡片尚未設定 workflowId")
+
     body = {
-        "workflowId": req.workflowId,
+        "workflowId": card_workflow_id,
         "nodeInfoList": req.nodeInfoList,
         "retainSeconds": req.retainSeconds,
     }
-    resp = await runninghub.post_workflow(
-        body, instance_type=req.instanceType or "default"
-    )
+    resp = await runninghub.post_workflow(body, instance_type=card["instance_type"])
 
     # 成功才寫進 tasks 表
     if resp.get("code") == 0:
@@ -203,9 +218,9 @@ async def submit_workflow_task(
                     """,
                     secrets.token_hex(8),
                     user_id,
-                    req.cardId,
-                    (req.cardTitle or "").strip(),
-                    req.workflowId,
+                    card["id"],
+                    card["title"],
+                    card_workflow_id,
                     rh_task_id,
                     req.nodeInfoList,
                     datetime.now(timezone.utc),
@@ -222,9 +237,17 @@ async def submit_workflow_task(
 async def submit_task(
     req: SubmitTaskRequest, user_id: str = Depends(auth.require_user)
 ):
+    card = await _active_card(req.cardId)
+    if card["card_type"] != "webapp":
+        raise HTTPException(status_code=400, detail="此卡片不是 webapp 應用")
+    webapp_id = (card["webapp_id"] or "").strip()
+    if not webapp_id:
+        raise HTTPException(status_code=400, detail="卡片尚未設定 webappId")
+    if req.webappId and req.webappId.strip() != webapp_id:
+        raise HTTPException(status_code=400, detail="webappId 與卡片設定不一致")
     resp = await runninghub.post_with_apikey(
         "/task/openapi/ai-app/run",
-        {"webappId": req.webappId, "nodeInfoList": req.nodeInfoList},
+        {"webappId": webapp_id, "nodeInfoList": req.nodeInfoList},
     )
     # 成功才記錄
     if resp.get("code") == 0:
@@ -242,9 +265,9 @@ async def submit_task(
                     """,
                     secrets.token_hex(8),
                     user_id,
-                    req.cardId,
-                    (req.cardTitle or "").strip(),
-                    req.webappId,
+                    card["id"],
+                    card["title"],
+                    webapp_id,
                     rh_task_id,
                     req.nodeInfoList,
                     datetime.now(timezone.utc),
@@ -425,12 +448,28 @@ def comfy_node_list(workflow) -> list[dict]:
     return nodes
 
 
+async def _active_card(card_id: str | None) -> dict:
+    if not card_id:
+        raise HTTPException(status_code=400, detail="缺少 cardId")
+    card = await db.fetch_one(
+        """SELECT id, title, card_type, webapp_id, workflow_id, instance_type,
+                  editable_fields, comfy_workflow
+        FROM cards
+        WHERE id=$1 AND enabled=TRUE AND hidden=FALSE""",
+        card_id,
+    )
+    if not card:
+        raise HTTPException(status_code=404, detail="應用不存在或已停用")
+    return card
+
+
 async def _comfy_card(card_id: str | None) -> dict | None:
     if not card_id:
         return None
     card = await db.fetch_one(
         """SELECT id, title, editable_fields, comfy_workflow FROM cards
-        WHERE id=$1 AND card_type='workflow' AND instance_type='comfyui'""",
+        WHERE id=$1 AND enabled=TRUE AND hidden=FALSE
+          AND card_type='workflow' AND instance_type='comfyui'""",
         card_id,
     )
     if card and not card["comfy_workflow"]:
@@ -439,13 +478,15 @@ async def _comfy_card(card_id: str | None) -> dict | None:
 
 
 async def _submit_comfy(card: dict, req: SubmitWorkflowRequest, user_id: str) -> dict:
+    if not card["comfy_workflow"]:
+        raise HTTPException(status_code=400, detail="此卡片尚未設定 ComfyUI workflow")
     prompt = comfyui.build_prompt(card["comfy_workflow"], card["editable_fields"], req.nodeInfoList)
     prompt_id = await comfyui.submit(prompt)
     await db.execute(
         """INSERT INTO tasks (id, user_id, card_id, card_title, card_type, webapp_id, workflow_id,
         rh_task_id, status, node_input, provider, created_at)
         VALUES ($1, $2, $3, $4, 'workflow', '', '', $5, 'QUEUED', $6, 'comfyui', NOW())""",
-        secrets.token_hex(8), user_id, card["id"], (req.cardTitle or card["title"] or "").strip(),
+        secrets.token_hex(8), user_id, card["id"], card["title"],
         prompt_id, req.nodeInfoList,
     )
     return {"code": 0, "msg": "success", "data": {"taskId": prompt_id}}
@@ -496,6 +537,113 @@ async def _owned_task(task_id: str, user_id: str) -> dict:
     return task
 
 
+_MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
+
+_UPLOAD_MIME_ALIASES = {
+    "image/jpg": "image/jpeg",
+    "image/pjpeg": "image/jpeg",
+    "audio/x-wav": "audio/wav",
+    "audio/wave": "audio/wav",
+    "audio/mp3": "audio/mpeg",
+    "audio/x-m4a": "audio/mp4",
+    "audio/m4a": "audio/mp4",
+    "video/mov": "video/quicktime",
+}
+_UPLOAD_MIME_EXT = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "video/quicktime": "mov",
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+    "audio/ogg": "ogg",
+    "audio/flac": "flac",
+    "audio/mp4": "m4a",
+    "audio/aac": "aac",
+    "audio/webm": "webm",
+}
+# 宣告的 MIME 必須與檔案開頭魔數相符（kind 由 _detect_upload_kind 判斷）
+_UPLOAD_MIME_KIND = {
+    "image/png": "png",
+    "image/jpeg": "jpeg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "video/mp4": "isobmff",
+    "video/webm": "ebml",
+    "video/quicktime": "isobmff",
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+    "audio/ogg": "ogg",
+    "audio/flac": "flac",
+    "audio/mp4": "isobmff",
+    "audio/aac": "aac",
+    "audio/webm": "ebml",
+}
+_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+_UPLOAD_TARGET_MIMES = {
+    "comfyui": _IMAGE_MIMES,
+    "runninghub": set(_UPLOAD_MIME_EXT),
+}
+
+
+def _detect_upload_kind(head: bytes) -> str | None:
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return "isobmff"
+    if len(head) >= 12 and head[4:8] in (b"moov", b"mdat", b"wide", b"free"):
+        return "isobmff"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "ebml"
+    if head.startswith(b"OggS"):
+        return "ogg"
+    if head.startswith(b"fLaC"):
+        return "flac"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "wav"
+    if head.startswith(b"ID3"):
+        return "mp3"
+    if len(head) >= 2 and head[0] == 0xFF:
+        if (head[1] & 0xF6) == 0xF0:
+            return "aac"
+        if (head[1] & 0xE0) == 0xE0:
+            return "mp3"
+    return None
+
+
+def _safe_upload_filename(filename: str | None, ext: str) -> str:
+    raw = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    stem = raw.rsplit(".", 1)[0] if "." in raw else raw
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem).strip("._-")[:60] or "upload"
+    return f"{stem}.{ext}"
+
+
+async def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(
+                status_code=413, detail=f"檔案超過 {limit // 1024 // 1024} MB"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @router.post(
     "/api/proxy/uploadFile",
     dependencies=[Depends(rate_limit("upload", limit=20, window_seconds=60))],
@@ -505,17 +653,28 @@ async def upload_file(
     target: str = "",
     _user: str = Depends(auth.require_user),
 ):
-    content = await file.read()
-    if target == "comfyui":
-        if len(content) > 30 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="檔案超過 30 MB")
-        name = await comfyui.upload_image(file.filename or "upload.png", content, file.content_type or "")
+    target_key = (target or "").strip().lower()
+    if target_key == "":
+        target_key = "runninghub"
+    if target_key not in _UPLOAD_TARGET_MIMES:
+        raise HTTPException(status_code=400, detail="不支援的上傳目標")
+
+    mime = (file.content_type or "").split(";", 1)[0].strip().lower()
+    mime = _UPLOAD_MIME_ALIASES.get(mime, mime)
+    if mime not in _UPLOAD_TARGET_MIMES[target_key]:
+        raise HTTPException(status_code=400, detail="不支援的檔案類型")
+
+    content = await _read_upload_limited(file, _MAX_UPLOAD_BYTES)
+    if not content:
+        raise HTTPException(status_code=400, detail="檔案為空")
+    if _detect_upload_kind(content[:16]) != _UPLOAD_MIME_KIND[mime]:
+        raise HTTPException(status_code=400, detail="檔案內容與類型不符")
+
+    filename = _safe_upload_filename(file.filename, _UPLOAD_MIME_EXT[mime])
+    if target_key == "comfyui":
+        name = await comfyui.upload_image(filename, content, mime)
         return {"code": 0, "msg": "success", "data": {"fileName": name, "fileType": "image"}}
-    return await runninghub.upload_binary(
-        file.filename or "upload.bin",
-        content,
-        file.content_type or "application/octet-stream",
-    )
+    return await runninghub.upload_binary(filename, content, mime)
 
 
 @router.post("/api/proxy/getAccountStatus")

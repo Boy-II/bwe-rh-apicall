@@ -23,6 +23,11 @@ jobs:
       - name: Install backend dependencies
         run: pip install -r requirements.txt
 
+      - name: Audit backend dependencies
+        run: |
+          python -m pip install pip-audit
+          python -m pip_audit -r requirements.txt
+
       - name: Backend tests (with PostgreSQL integration)
         run: |
           # The runner image ships PostgreSQL binaries; integration tests start their own instance.
@@ -38,7 +43,8 @@ jobs:
       - name: Frontend build & tests
         working-directory: web
         run: |
-          npm ci --no-audit --no-fund
+          npm ci --no-fund
+          npm audit --audit-level=high
           npm run build
           npm test
 

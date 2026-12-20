@@ -1,10 +1,21 @@
 """使用者 / 管理員認證端點。"""
 
+import hashlib
+import logging
 import secrets
 from fastapi import APIRouter, HTTPException, Request
 
 from app.core import auth, config, db, security
 from app.schemas import AdminLoginRequest, UserLoginRequest, UserRegisterRequest
+
+logger = logging.getLogger(__name__)
+
+_ADMIN_ACCOUNT_KEY = hashlib.sha256(b"admin").hexdigest()
+_ADMIN_RATE_ACCOUNT_LIMIT = 10
+_ADMIN_RATE_WINDOW_SECONDS = 900
+_ADMIN_RATE_IP_LIMIT = 50
+_ADMIN_MAX_FAILURES = 5
+_ADMIN_LOCKOUT_SECONDS = 900
 
 router = APIRouter()
 
@@ -102,9 +113,51 @@ async def user_verify(request: Request):
 
 
 @router.post("/api/admin/login")
-async def admin_login(req: AdminLoginRequest):
-    if not config.ADMIN_PASSWORD or req.password != config.ADMIN_PASSWORD:
+async def admin_login(req: AdminLoginRequest, request: Request):
+    from app.core.rate_limit import (
+        check_failure_lockout,
+        check_rate_limit,
+        clear_failures,
+        record_failure,
+    )
+
+    ip = request.client.host if request.client else "unknown"
+    await check_failure_lockout(
+        _ADMIN_ACCOUNT_KEY,
+        "admin-login-fail-account",
+        _ADMIN_MAX_FAILURES,
+        _ADMIN_LOCKOUT_SECONDS,
+    )
+    await check_failure_lockout(
+        ip,
+        "admin-login-fail-ip",
+        _ADMIN_MAX_FAILURES,
+        _ADMIN_LOCKOUT_SECONDS,
+    )
+    await check_rate_limit(
+        _ADMIN_ACCOUNT_KEY,
+        "admin-login-account",
+        _ADMIN_RATE_ACCOUNT_LIMIT,
+        _ADMIN_RATE_WINDOW_SECONDS,
+    )
+    await check_rate_limit(
+        ip, "admin-login-ip", _ADMIN_RATE_IP_LIMIT, _ADMIN_RATE_WINDOW_SECONDS
+    )
+
+    expected = config.ADMIN_PASSWORD or ""
+    valid = bool(expected) and secrets.compare_digest(
+        req.password.encode("utf-8"), expected.encode("utf-8")
+    )
+    if not valid:
+        await record_failure(
+            _ADMIN_ACCOUNT_KEY, "admin-login-fail-account", _ADMIN_LOCKOUT_SECONDS
+        )
+        await record_failure(ip, "admin-login-fail-ip", _ADMIN_LOCKOUT_SECONDS)
+        logger.warning("管理員登入失敗（IP：%s）", ip)
         raise HTTPException(status_code=401, detail="密碼錯誤")
+
+    await clear_failures(_ADMIN_ACCOUNT_KEY, "admin-login-fail-account")
+    await clear_failures(ip, "admin-login-fail-ip")
     token = await auth.issue_admin_token()
     return {"token": token}
 

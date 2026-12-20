@@ -48,6 +48,73 @@ async def check_rate_limit(
         )
 
 
+# ===== 登入失敗鎖定 =====
+
+
+def _failure_key(identifier: str, bucket: str) -> str:
+    return f"ratelimit:lock:{bucket}:{identifier}"
+
+
+def _too_many_attempts(retry_after: int) -> HTTPException:
+    retry_after = max(1, int(retry_after))
+    return HTTPException(
+        status_code=429,
+        detail=f"嘗試次數過多，請 {retry_after} 秒後再試",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+async def check_failure_lockout(
+    identifier: str,
+    bucket: str,
+    max_failures: int,
+    window_seconds: int,
+) -> None:
+    """連續失敗達 max_failures 次時，在視窗內鎖定該 identifier。"""
+    try:
+        redis = redis_client.client()
+    except RuntimeError:
+        return
+    key = _failure_key(identifier, bucket)
+    raw = await redis.get(key)
+    if raw is None:
+        return
+    try:
+        failures = int(raw)
+    except (TypeError, ValueError):
+        failures = 0
+    if failures < max_failures:
+        return
+    ttl = await redis.ttl(key)
+    retry_after = (
+        int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else window_seconds
+    )
+    raise _too_many_attempts(retry_after)
+
+
+async def record_failure(
+    identifier: str, bucket: str, window_seconds: int
+) -> None:
+    """記錄一次登入失敗；第一次失敗時設定視窗 TTL。"""
+    try:
+        redis = redis_client.client()
+    except RuntimeError:
+        return
+    key = _failure_key(identifier, bucket)
+    failures = await redis.incr(key)
+    if failures == 1:
+        await redis.expire(key, window_seconds)
+
+
+async def clear_failures(identifier: str, bucket: str) -> None:
+    """登入成功後清除失敗計數（避免正常使用者殘留鎖定計數）。"""
+    try:
+        redis = redis_client.client()
+    except RuntimeError:
+        return
+    await redis.delete(_failure_key(identifier, bucket))
+
+
 def rate_limit(bucket: str, limit: int, window_seconds: int):
     """FastAPI dependency factory：以 user_id 為 key。"""
 
