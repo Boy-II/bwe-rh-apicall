@@ -65,13 +65,36 @@ class DependencyAuditRegressionTests(unittest.TestCase):
         self.assertIn("npm audit", workflow)
         self.assertNotIn("--no-audit", workflow)
 
-    def test_dockerfile_enables_proxy_headers_with_trusted_proxies_only(self):
+    def test_dockerfile_and_prod_compose_use_trusted_proxy_networks(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("--proxy-headers", dockerfile)
-        match = re.search(r"--forwarded-allow-ips=(\S+)", dockerfile)
-        self.assertIsNotNone(match)
-        self.assertIn("FORWARDED_ALLOW_IPS", match.group(1))
-        self.assertNotEqual(match.group(1), "*")
+        self.assertIn(
+            "--forwarded-allow-ips=${FORWARDED_ALLOW_IPS:-127.0.0.1,::1}",
+            dockerfile,
+        )
+        compose = (ROOT / "deploy/docker-compose.prod.example.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("FORWARDED_ALLOW_IPS", compose)
+        self.assertIn("172.18.0.0/16", compose)
+        self.assertIn("subnet: 172.18.0.0/16", compose)
+        for line in compose.splitlines():
+            if (
+                "FORWARDED_ALLOW_IPS" in line
+                and not line.strip().startswith("#")
+            ):
+                self.assertNotIn("*", line)
+        env_lines = [
+            line.strip()
+            for line in (ROOT / ".env.example").read_text(
+                encoding="utf-8"
+            ).splitlines()
+            if line.strip().startswith("FORWARDED_ALLOW_IPS=")
+        ]
+        self.assertEqual(env_lines, ["FORWARDED_ALLOW_IPS=172.18.0.0/16"])
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("FORWARDED_ALLOW_IPS", readme)
+        self.assertIn("172.18.0.0/16", readme)
 
 
 class PillowParseRegressionTest(unittest.TestCase):

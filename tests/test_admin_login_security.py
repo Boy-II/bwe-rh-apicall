@@ -215,6 +215,93 @@ class AdminLoginSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.status_code, 401)
         self.issue_token.assert_not_awaited()
 
+    async def test_auth_login_admin_attacker_cannot_lock_admin_from_other_ip(self):
+        redis = FakeRedis()
+        with (
+            patch.object(rate_limit.redis_client, "_client", redis),
+            patch.object(rate_limit, "check_rate_limit", AsyncMock()),
+            patch.object(
+                config,
+                "get_jwt_secret",
+                return_value="unit-test-jwt-secret-at-least-32-characters",
+            ),
+        ):
+            attacker = httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=self.app, client=("203.0.113.80", 1234)
+                ),
+                base_url="http://test",
+            )
+            admin = httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=self.app, client=("198.51.100.81", 4321)
+                ),
+                base_url="http://test",
+            )
+            try:
+                statuses = []
+                for _ in range(12):
+                    res = await attacker.post(
+                        "/api/auth/login",
+                        json={"username": "admin", "password": "wrong"},
+                    )
+                    statuses.append(res.status_code)
+                self.assertEqual(statuses[:5], [401] * 5)
+                self.assertTrue(all(status == 429 for status in statuses[5:]))
+                account_key = hashlib.sha256(b"admin").hexdigest()
+                fail_key = (
+                    f"ratelimit:lock:admin-login-fail:"
+                    f"{account_key}:203.0.113.80"
+                )
+                self.assertEqual(redis.values[fail_key], "5")
+
+                res = await admin.post(
+                    "/api/auth/login",
+                    json={
+                        "username": "admin",
+                        "password": "admin-test-password",
+                    },
+                )
+                self.assertEqual(res.status_code, 200, res.text)
+                data = res.json()
+                self.assertEqual(data["role"], "admin")
+                self.assertEqual(data["adminToken"], "admin-token")
+                self.assertTrue(data["token"])
+                self.issue_token.assert_awaited_once()
+            finally:
+                await attacker.aclose()
+                await admin.aclose()
+
+    async def test_user_login_account_limit_is_scoped_by_ip(self):
+        with (
+            patch.object(rate_limit, "check_rate_limit", AsyncMock()) as rate,
+            patch.object(
+                auth_router.db, "fetch_one", AsyncMock(return_value=None)
+            ),
+            patch.object(
+                auth_router.security, "verify_password", lambda password, hashed: False
+            ),
+        ):
+            res = await self.client.post(
+                "/api/auth/login",
+                json={"username": "001", "password": "wrong"},
+            )
+        self.assertEqual(res.status_code, 401)
+        account_key = hashlib.sha256(b"001").hexdigest()
+        self.assertTrue(
+            any(
+                c.args
+                == (f"{account_key}:127.0.0.1", "login-account", 10, 900)
+                for c in rate.await_args_list
+            )
+        )
+        self.assertTrue(
+            any(
+                c.args == ("127.0.0.1", "login-ip", 200, 900)
+                for c in rate.await_args_list
+            )
+        )
+
     async def test_trusted_proxy_forwarded_ip_is_used_but_untrusted_header_ignored(
         self,
     ):

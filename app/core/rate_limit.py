@@ -15,40 +15,68 @@ from fastapi import HTTPException, Request, Depends
 from app.core import redis_client
 from app.core.auth import require_user
 
+# 單一 Lua script 內原子完成：清過期 → 計數 → 未超限才寫入，避免並發請求同時讀到相同計數。
+_RATE_LIMIT_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window_start = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+local ttl = tonumber(ARGV[5])
+local window_seconds = tonumber(ARGV[6])
+
+redis.call('ZREMRANGEBYSCORE', key, 0, window_start)
+local current_count = redis.call('ZCARD', key)
+if current_count >= limit then
+  local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  local retry_after = window_seconds
+  if oldest[2] then
+    retry_after = math.max(1, math.floor(tonumber(oldest[2]) + window_seconds - now) + 1)
+  end
+  return {0, current_count, retry_after}
+end
+
+redis.call('ZADD', key, now, member)
+redis.call('EXPIRE', key, ttl)
+return {1, current_count + 1, 0}
+"""
+
 
 async def check_rate_limit(
     identifier: str, bucket: str, limit: int, window_seconds: int
 ) -> None:
     """超過限制就丟 429。
 
-    用 Redis sorted set 實作 sliding window：
-    - score / value 都用 timestamp（亂數 suffix 避重）
-    - 每次請求：移除過期成員 → 計數 → 不超就加入
+    用 Redis sorted set + Lua script 實作原子 sliding window：
+    - 單次 EVAL 內完成「移除過期 → 計數 → 未超限才加入」；
+    - 超限的請求不會被加入，也不延長既有視窗。
+    - 回傳 [allowed, current_count, retry_after]。
     """
     now = time.time()
     key = f"ratelimit:{bucket}:{identifier}"
     window_start = now - window_seconds
+    member = f"{now}:{secrets.token_hex(4)}"
 
     redis = redis_client.client()
-    pipe = redis.pipeline()
-    pipe.zremrangebyscore(key, 0, window_start)
-    pipe.zcard(key)
-    _, current_count = await pipe.execute()
+    allowed, _, retry_after = await redis.eval(
+        _RATE_LIMIT_LUA,
+        1,
+        key,
+        str(now),
+        str(window_start),
+        str(limit),
+        member,
+        str(window_seconds + 5),
+        str(window_seconds),
+    )
 
-    if current_count >= limit:
-        oldest = await redis.zrange(key, 0, 0, withscores=True)  # 最舊一筆，計算實際剩餘時間
-        oldest_score = oldest[0][1] if oldest else now - window_seconds
-        retry_after = max(1, int(oldest_score + window_seconds - now) + 1)
+    if not int(allowed):
+        retry_after = max(1, int(retry_after))
         raise HTTPException(
             status_code=429,
             detail=f"請求過於頻繁，請 {retry_after} 秒後再試",
             headers={"Retry-After": str(retry_after)},
         )
-
-    pipe = redis.pipeline()
-    pipe.zadd(key, {f"{now}:{secrets.token_hex(4)}": now})
-    pipe.expire(key, window_seconds + 5)
-    await pipe.execute()
 
 
 # ===== 登入失敗鎖定 =====

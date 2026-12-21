@@ -34,6 +34,47 @@ def _profile(user: dict) -> dict:
     }
 
 
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+async def _verify_admin_password(password: str, request: Request) -> None:
+    """管理員密碼驗證（/api/auth/login 與 /api/admin/login 共用）。
+
+    失敗鎖定與限流皆以來源 IP 為 scope，被鎖定／限流的請求在密碼比對前
+    就中止，不會累加失敗次數，也不會從其他 IP 鎖住管理員。
+    """
+    from app.core.rate_limit import (
+        check_failure_lockout,
+        check_rate_limit,
+        clear_failures,
+        record_failure,
+    )
+
+    ip = _client_ip(request)
+    account_ip = f"{_ADMIN_ACCOUNT_KEY}:{ip}"
+    await check_failure_lockout(
+        account_ip,
+        "admin-login-fail",
+        _ADMIN_MAX_FAILURES,
+        _ADMIN_LOCKOUT_SECONDS,
+    )
+    await check_rate_limit(
+        ip, "admin-login-ip", _ADMIN_RATE_IP_LIMIT, _ADMIN_RATE_WINDOW_SECONDS
+    )
+
+    expected = config.ADMIN_PASSWORD or ""
+    valid = bool(expected) and secrets.compare_digest(
+        password.encode("utf-8"), expected.encode("utf-8")
+    )
+    if not valid:
+        await record_failure(account_ip, "admin-login-fail", _ADMIN_LOCKOUT_SECONDS)
+        logger.warning("管理員登入失敗（IP：%s）", ip)
+        raise HTTPException(status_code=401, detail="密碼錯誤")
+
+    await clear_failures(account_ip, "admin-login-fail")
+
+
 @router.post("/api/auth/register")
 async def user_register(req: UserRegisterRequest):
     raise HTTPException(
@@ -48,19 +89,8 @@ async def user_login(req: UserLoginRequest, request: Request):
     import hashlib
 
     username = req.username.strip()
-    # Hash identifiers so rate-limit keys do not expose employee IDs.
-    identifier = hashlib.sha256(username.encode()).hexdigest()
-    await check_rate_limit(identifier, "login-account", 10, 900)
-    await check_rate_limit(
-        request.client.host if request.client else "unknown", "login-ip", 200, 900
-    )
-    if (
-        username == "admin"
-        and config.ADMIN_PASSWORD
-        and secrets.compare_digest(
-            req.password.encode(), config.ADMIN_PASSWORD.encode()
-        )
-    ):
+    if username == "admin":
+        await _verify_admin_password(req.password, request)
         return {
             "token": auth.create_user_token(auth.ADMIN_USER_ID),
             "username": "admin",
@@ -70,6 +100,13 @@ async def user_login(req: UserLoginRequest, request: Request):
             "role": "admin",
             "adminToken": await auth.issue_admin_token(),
         }
+
+    ip = _client_ip(request)
+    # Hash identifiers so rate-limit keys do not expose employee IDs.
+    # account bucket 也綁定 IP，避免攻擊者從其他 IP 打滿某帳號的全域額度。
+    identifier = f"{hashlib.sha256(username.encode()).hexdigest()}:{ip}"
+    await check_rate_limit(identifier, "login-account", 10, 900)
+    await check_rate_limit(ip, "login-ip", 200, 900)
     user = await db.fetch_one(
         "SELECT * FROM users WHERE username=$1 AND auth_source='bwhr'", username
     ) or await db.fetch_one(
@@ -113,37 +150,7 @@ async def user_verify(request: Request):
 
 @router.post("/api/admin/login")
 async def admin_login(req: AdminLoginRequest, request: Request):
-    from app.core.rate_limit import (
-        check_failure_lockout,
-        check_rate_limit,
-        clear_failures,
-        record_failure,
-    )
-
-    ip = request.client.host if request.client else "unknown"
-    # 失敗鎖定與帳號 bucket 都綁定來源 IP，攻擊者無法從其他 IP 鎖住管理員。
-    account_ip = f"{_ADMIN_ACCOUNT_KEY}:{ip}"
-    await check_failure_lockout(
-        account_ip,
-        "admin-login-fail",
-        _ADMIN_MAX_FAILURES,
-        _ADMIN_LOCKOUT_SECONDS,
-    )
-    await check_rate_limit(
-        ip, "admin-login-ip", _ADMIN_RATE_IP_LIMIT, _ADMIN_RATE_WINDOW_SECONDS
-    )
-
-    expected = config.ADMIN_PASSWORD or ""
-    valid = bool(expected) and secrets.compare_digest(
-        req.password.encode("utf-8"), expected.encode("utf-8")
-    )
-    if not valid:
-        # 只有真正驗證失敗的密碼才計入鎖定；已被鎖定或限流的請求不會走到這裡。
-        await record_failure(account_ip, "admin-login-fail", _ADMIN_LOCKOUT_SECONDS)
-        logger.warning("管理員登入失敗（IP：%s）", ip)
-        raise HTTPException(status_code=401, detail="密碼錯誤")
-
-    await clear_failures(account_ip, "admin-login-fail")
+    await _verify_admin_password(req.password, request)
     token = await auth.issue_admin_token()
     return {"token": token}
 
