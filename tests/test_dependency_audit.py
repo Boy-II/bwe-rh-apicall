@@ -65,6 +65,14 @@ class DependencyAuditRegressionTests(unittest.TestCase):
         self.assertIn("npm audit", workflow)
         self.assertNotIn("--no-audit", workflow)
 
+    def test_dockerfile_enables_proxy_headers_with_trusted_proxies_only(self):
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("--proxy-headers", dockerfile)
+        match = re.search(r"--forwarded-allow-ips=(\S+)", dockerfile)
+        self.assertIsNotNone(match)
+        self.assertIn("FORWARDED_ALLOW_IPS", match.group(1))
+        self.assertNotEqual(match.group(1), "*")
+
 
 class PillowParseRegressionTest(unittest.TestCase):
     def test_pillow_still_parses_supported_image(self):

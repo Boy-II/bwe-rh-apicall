@@ -33,12 +33,10 @@ async def check_rate_limit(
     pipe = redis.pipeline()
     pipe.zremrangebyscore(key, 0, window_start)
     pipe.zcard(key)
-    pipe.zadd(key, {f"{now}:{secrets.token_hex(4)}": now})
-    pipe.expire(key, window_seconds + 5)
-    pipe.zrange(key, 0, 0, withscores=True)  # 最舊一筆，計算實際剩餘時間
-    _, current_count, _, _, oldest = await pipe.execute()
+    _, current_count = await pipe.execute()
 
     if current_count >= limit:
+        oldest = await redis.zrange(key, 0, 0, withscores=True)  # 最舊一筆，計算實際剩餘時間
         oldest_score = oldest[0][1] if oldest else now - window_seconds
         retry_after = max(1, int(oldest_score + window_seconds - now) + 1)
         raise HTTPException(
@@ -46,6 +44,11 @@ async def check_rate_limit(
             detail=f"請求過於頻繁，請 {retry_after} 秒後再試",
             headers={"Retry-After": str(retry_after)},
         )
+
+    pipe = redis.pipeline()
+    pipe.zadd(key, {f"{now}:{secrets.token_hex(4)}": now})
+    pipe.expire(key, window_seconds + 5)
+    await pipe.execute()
 
 
 # ===== 登入失敗鎖定 =====

@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from app.core import auth, config, rate_limit
 from app.routers import auth as auth_router
@@ -79,25 +80,24 @@ class AdminLoginSecurityTests(unittest.IsolatedAsyncioTestCase):
             b"admin-test-password", b"admin-test-password"
         )
         account_key = hashlib.sha256(b"admin").hexdigest()
+        scope_key = f"{account_key}:127.0.0.1"
         self.assertTrue(
             any(
-                c.args == (account_key, "admin-login-account", 10, 900)
+                c.args == ("127.0.0.1", "admin-login-ip", 50, 900)
                 for c in rate.await_args_list
             )
         )
         self.assertTrue(
             any(
-                c.args[1:] == ("admin-login-ip", 50, 900)
-                and c.args[0] == "127.0.0.1"
-                for c in rate.await_args_list
+                c.args == (scope_key, "admin-login-fail", 5, 900)
+                for c in locked.await_args_list
             )
         )
-        self.assertEqual(locked.await_count, 2)
         failed.assert_not_awaited()
-        self.assertEqual(cleared.await_count, 2)
+        cleared.assert_awaited_once_with(scope_key, "admin-login-fail")
         self.issue_token.assert_awaited_once()
 
-    async def test_wrong_non_ascii_password_records_account_and_ip_failures(self):
+    async def test_wrong_non_ascii_password_records_ip_scoped_failure(self):
         with (
             patch.object(rate_limit, "check_rate_limit", AsyncMock()),
             patch.object(rate_limit, "check_failure_lockout", AsyncMock()),
@@ -109,52 +109,79 @@ class AdminLoginSecurityTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(res.status_code, 401)
         account_key = hashlib.sha256(b"admin").hexdigest()
-        self.assertTrue(
-            any(
-                c.args == (account_key, "admin-login-fail-account", 900)
-                for c in failed.await_args_list
-            )
-        )
-        self.assertTrue(
-            any(
-                c.args == ("127.0.0.1", "admin-login-fail-ip", 900)
-                for c in failed.await_args_list
-            )
-        )
+        scope_key = f"{account_key}:127.0.0.1"
+        failed.assert_awaited_once_with(scope_key, "admin-login-fail", 900)
         cleared.assert_not_awaited()
         self.issue_token.assert_not_awaited()
 
-    async def test_five_failures_lock_account_even_for_correct_password(self):
+    async def test_locked_attacker_ip_does_not_block_admin_from_other_ip(self):
         redis = FakeRedis()
         with (
             patch.object(rate_limit.redis_client, "_client", redis),
             patch.object(rate_limit, "check_rate_limit", AsyncMock()),
         ):
-            for _ in range(5):
-                res = await self.client.post(
-                    "/api/admin/login", json={"password": "wrong"}
-                )
-                self.assertEqual(res.status_code, 401)
-            res = await self.client.post(
-                "/api/admin/login", json={"password": "admin-test-password"}
-            )
-            self.assertEqual(res.status_code, 429)
-            self.assertIn("Retry-After", res.headers)
-            self.issue_token.assert_not_awaited()
-            # Account lockout applies across source IPs.
-            other = httpx.AsyncClient(
+            attacker = httpx.AsyncClient(
                 transport=httpx.ASGITransport(
-                    app=self.app, client=("10.0.0.5", 1234)
+                    app=self.app, client=("203.0.113.7", 1234)
+                ),
+                base_url="http://test",
+            )
+            admin = httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=self.app, client=("198.51.100.9", 4321)
                 ),
                 base_url="http://test",
             )
             try:
-                res = await other.post(
+                for _ in range(5):
+                    res = await attacker.post(
+                        "/api/admin/login", json={"password": "wrong"}
+                    )
+                    self.assertEqual(res.status_code, 401)
+                locked = await attacker.post(
                     "/api/admin/login", json={"password": "admin-test-password"}
                 )
+                self.assertEqual(locked.status_code, 429)
+                self.assertIn("Retry-After", locked.headers)
+                # 已被鎖定的請求不得再累加失敗次數。
+                for _ in range(3):
+                    res = await attacker.post(
+                        "/api/admin/login", json={"password": "wrong"}
+                    )
+                    self.assertEqual(res.status_code, 429)
+                account_key = hashlib.sha256(b"admin").hexdigest()
+                attacker_key = (
+                    f"ratelimit:lock:admin-login-fail:{account_key}:203.0.113.7"
+                )
+                self.assertEqual(redis.values[attacker_key], "5")
+
+                res = await admin.post(
+                    "/api/admin/login", json={"password": "admin-test-password"}
+                )
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(res.json(), {"token": "admin-token"})
+                self.issue_token.assert_awaited_once()
             finally:
-                await other.aclose()
-            self.assertEqual(res.status_code, 429)
+                await attacker.aclose()
+                await admin.aclose()
+
+    async def test_rate_limited_request_does_not_record_failure(self):
+        with (
+            patch.object(
+                rate_limit,
+                "check_rate_limit",
+                AsyncMock(side_effect=HTTPException(status_code=429)),
+            ),
+            patch.object(rate_limit, "check_failure_lockout", AsyncMock()),
+            patch.object(rate_limit, "record_failure", AsyncMock()) as failed,
+            patch.object(rate_limit, "clear_failures", AsyncMock()),
+        ):
+            res = await self.client.post(
+                "/api/admin/login", json={"password": "wrong"}
+            )
+        self.assertEqual(res.status_code, 429)
+        failed.assert_not_awaited()
+        self.issue_token.assert_not_awaited()
 
     async def test_successful_login_clears_failure_counter(self):
         redis = FakeRedis()
@@ -187,3 +214,55 @@ class AdminLoginSecurityTests(unittest.IsolatedAsyncioTestCase):
             res = await self.client.post("/api/admin/login", json={"password": ""})
         self.assertEqual(res.status_code, 401)
         self.issue_token.assert_not_awaited()
+
+    async def test_trusted_proxy_forwarded_ip_is_used_but_untrusted_header_ignored(
+        self,
+    ):
+        proxied_app = ProxyHeadersMiddleware(self.app, trusted_hosts="10.0.0.254")
+        account_key = hashlib.sha256(b"admin").hexdigest()
+        with (
+            patch.object(rate_limit, "check_rate_limit", AsyncMock()) as rate,
+            patch.object(rate_limit, "check_failure_lockout", AsyncMock()),
+            patch.object(rate_limit, "record_failure", AsyncMock()) as failed,
+        ):
+            trusted = httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=proxied_app, client=("10.0.0.254", 1234)
+                ),
+                base_url="http://test",
+            )
+            try:
+                res = await trusted.post(
+                    "/api/admin/login",
+                    headers={"X-Forwarded-For": "203.0.113.7"},
+                    json={"password": "wrong"},
+                )
+                self.assertEqual(res.status_code, 401)
+            finally:
+                await trusted.aclose()
+            self.assertEqual(rate.await_args.args[0], "203.0.113.7")
+            self.assertEqual(
+                failed.await_args.args[0], f"{account_key}:203.0.113.7"
+            )
+
+            rate.reset_mock()
+            failed.reset_mock()
+            untrusted = httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=proxied_app, client=("198.51.100.20", 1234)
+                ),
+                base_url="http://test",
+            )
+            try:
+                res = await untrusted.post(
+                    "/api/admin/login",
+                    headers={"X-Forwarded-For": "203.0.113.7"},
+                    json={"password": "wrong"},
+                )
+                self.assertEqual(res.status_code, 401)
+            finally:
+                await untrusted.aclose()
+            self.assertEqual(rate.await_args.args[0], "198.51.100.20")
+            self.assertEqual(
+                failed.await_args.args[0], f"{account_key}:198.51.100.20"
+            )

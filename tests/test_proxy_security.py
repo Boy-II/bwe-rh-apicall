@@ -334,6 +334,128 @@ class ProxySecurityTests(PostgresMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.status_code, 200, res.text)
         self.comfy_submit.assert_awaited_once()
 
+    async def test_admin_token_can_use_hidden_cards_but_users_cannot(self):
+        await self._card(
+            "wf-hidden-admin",
+            card_type="workflow",
+            workflow_id="wf-hidden-admin",
+            instance_type="plus",
+            hidden=True,
+        )
+        await self._card(
+            "web-hidden-admin",
+            card_type="webapp",
+            webapp_id="app-hidden-admin",
+            hidden=True,
+        )
+        await self._card(
+            "comfy-hidden-admin",
+            card_type="workflow",
+            workflow_id="",
+            instance_type="comfyui",
+            comfy_workflow=COMFY_WORKFLOW,
+            hidden=True,
+        )
+        await self._card(
+            "wf-hidden-disabled",
+            card_type="workflow",
+            workflow_id="wf-disabled",
+            hidden=True,
+            enabled=False,
+        )
+        headers = {"X-Admin-Token": "admin-token"}
+
+        with patch.object(
+            proxy.auth, "is_admin_token_valid", AsyncMock(return_value=False)
+        ):
+            res = await self.client.post(
+                "/api/proxy/submitWorkflowTask",
+                headers=headers,
+                json={"cardId": "wf-hidden-admin", "nodeInfoList": []},
+            )
+            self.assertEqual(res.status_code, 404)
+            res = await self.client.post(
+                "/api/proxy/submitTask",
+                headers=headers,
+                json={
+                    "cardId": "web-hidden-admin",
+                    "webappId": "app-hidden-admin",
+                    "nodeInfoList": [],
+                },
+            )
+            self.assertEqual(res.status_code, 404)
+            res = await self.client.post(
+                "/api/proxy/getWorkflowJson",
+                headers=headers,
+                json={"cardId": "comfy-hidden-admin"},
+            )
+            self.assertEqual(res.status_code, 400)
+        self.post_workflow.assert_not_awaited()
+        self.post_apikey.assert_not_awaited()
+        self.comfy_submit.assert_not_awaited()
+
+        with patch.object(
+            proxy.auth, "is_admin_token_valid", AsyncMock(return_value=True)
+        ) as admin_check:
+            res = await self.client.post(
+                "/api/proxy/submitWorkflowTask",
+                headers=headers,
+                json={"cardId": "wf-hidden-admin", "nodeInfoList": []},
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(
+                self.post_workflow.await_args.args[0]["workflowId"],
+                "wf-hidden-admin",
+            )
+            self.assertEqual(
+                self.post_workflow.await_args.kwargs["instance_type"], "plus"
+            )
+
+            res = await self.client.post(
+                "/api/proxy/submitTask",
+                headers=headers,
+                json={
+                    "cardId": "web-hidden-admin",
+                    "webappId": "app-hidden-admin",
+                    "nodeInfoList": [],
+                },
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(
+                self.post_apikey.await_args.args[1]["webappId"],
+                "app-hidden-admin",
+            )
+
+            res = await self.client.post(
+                "/api/proxy/getWorkflowJson",
+                headers=headers,
+                json={"cardId": "comfy-hidden-admin"},
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(res.json()["data"]["nodeInfoList"])
+
+            res = await self.client.post(
+                "/api/proxy/submitWorkflowTask",
+                headers=headers,
+                json={"cardId": "comfy-hidden-admin", "nodeInfoList": []},
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            self.comfy_submit.assert_awaited_once()
+
+            # Disabled cards stay unavailable even to admins (same as /api/cards).
+            res = await self.client.post(
+                "/api/proxy/submitWorkflowTask",
+                headers=headers,
+                json={"cardId": "wf-hidden-disabled", "nodeInfoList": []},
+            )
+            self.assertEqual(res.status_code, 404)
+            self.assertTrue(
+                any(
+                    call.args == ("admin-token",)
+                    for call in admin_check.await_args_list
+                )
+            )
+
     async def test_upload_rejects_unknown_target_bad_mime_and_bad_magic(self):
         image = png()
         res = await self.client.post(

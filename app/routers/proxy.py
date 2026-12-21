@@ -6,7 +6,7 @@ import re
 import secrets
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 
 from app.core import auth, config, db
 from app.core.rate_limit import rate_limit
@@ -134,7 +134,9 @@ def _parse_workflow_prompt(prompt_str: str) -> list[dict]:
 
 @router.post("/api/proxy/getWorkflowJson")
 async def get_workflow_json(
-    req: WorkflowFormatRequest, _user: str = Depends(auth.require_user)
+    req: WorkflowFormatRequest,
+    request: Request,
+    _user: str = Depends(auth.require_user),
 ):
     """取得 workflow 的可修改節點清單（給管理員設定 editable_fields，或使用者執行時查 default）。
 
@@ -142,7 +144,9 @@ async def get_workflow_json(
     我們把 prompt JSON 攤平成 nodeInfoList 形式，跟 webapp getNodeInfo 對齊。
     本地 ComfyUI 卡片（帶 cardId）改用卡片內存的 workflow。
     """
-    card = await _comfy_card(req.cardId)
+    card = await _comfy_card(
+        req.cardId, include_hidden=await _is_admin_request(request)
+    )
     if card:
         return {"code": 0, "msg": "success", "data": {"nodeInfoList": comfy_node_list(card["comfy_workflow"])}}
     if not req.workflowId:
@@ -166,7 +170,9 @@ async def get_workflow_json(
     dependencies=[Depends(rate_limit("submit", limit=30, window_seconds=3600))],
 )
 async def submit_workflow_task(
-    req: SubmitWorkflowRequest, user_id: str = Depends(auth.require_user)
+    req: SubmitWorkflowRequest,
+    request: Request,
+    user_id: str = Depends(auth.require_user),
 ):
     """提交 workflow 任務。
     端點依卡片設定的 instanceType 切換：
@@ -175,7 +181,9 @@ async def submit_workflow_task(
       - comfyui      → 本地工作站 ComfyUI
     卡片、workflowId、instanceType 一律以後端 cardId 查詢結果為準。
     """
-    card = await _active_card(req.cardId)
+    card = await _active_card(
+        req.cardId, include_hidden=await _is_admin_request(request)
+    )
     if card["card_type"] != "workflow":
         raise HTTPException(status_code=400, detail="此卡片不是 workflow 應用")
     card_workflow_id = card["workflow_id"] or ""
@@ -235,9 +243,13 @@ async def submit_workflow_task(
     dependencies=[Depends(rate_limit("submit", limit=30, window_seconds=3600))],
 )
 async def submit_task(
-    req: SubmitTaskRequest, user_id: str = Depends(auth.require_user)
+    req: SubmitTaskRequest,
+    request: Request,
+    user_id: str = Depends(auth.require_user),
 ):
-    card = await _active_card(req.cardId)
+    card = await _active_card(
+        req.cardId, include_hidden=await _is_admin_request(request)
+    )
     if card["card_type"] != "webapp":
         raise HTTPException(status_code=400, detail="此卡片不是 webapp 應用")
     webapp_id = (card["webapp_id"] or "").strip()
@@ -448,29 +460,40 @@ def comfy_node_list(workflow) -> list[dict]:
     return nodes
 
 
-async def _active_card(card_id: str | None) -> dict:
+async def _is_admin_request(request: Request) -> bool:
+    """與 /api/cards 相同規則：有效的 admin token 才可操作 hidden 卡片。"""
+    return await auth.is_admin_token_valid(
+        request.headers.get("X-Admin-Token", "")
+    )
+
+
+async def _active_card(card_id: str | None, *, include_hidden: bool = False) -> dict:
     if not card_id:
         raise HTTPException(status_code=400, detail="缺少 cardId")
     card = await db.fetch_one(
         """SELECT id, title, card_type, webapp_id, workflow_id, instance_type,
                   editable_fields, comfy_workflow
         FROM cards
-        WHERE id=$1 AND enabled=TRUE AND hidden=FALSE""",
+        WHERE id=$1 AND enabled=TRUE AND ($2 OR hidden=FALSE)""",
         card_id,
+        include_hidden,
     )
     if not card:
         raise HTTPException(status_code=404, detail="應用不存在或已停用")
     return card
 
 
-async def _comfy_card(card_id: str | None) -> dict | None:
+async def _comfy_card(
+    card_id: str | None, *, include_hidden: bool = False
+) -> dict | None:
     if not card_id:
         return None
     card = await db.fetch_one(
         """SELECT id, title, editable_fields, comfy_workflow FROM cards
-        WHERE id=$1 AND enabled=TRUE AND hidden=FALSE
+        WHERE id=$1 AND enabled=TRUE AND ($2 OR hidden=FALSE)
           AND card_type='workflow' AND instance_type='comfyui'""",
         card_id,
+        include_hidden,
     )
     if card and not card["comfy_workflow"]:
         raise HTTPException(status_code=400, detail="此卡片尚未設定 ComfyUI workflow")
