@@ -530,6 +530,7 @@ export const proxy = {
       method: 'POST',
       body: json({ webappId, nodeInfoList, cardId, cardTitle }),
       user: true,
+      admin: true,
     });
     return unwrapRh(env);
   },
@@ -537,7 +538,7 @@ export const proxy = {
   getWorkflowJson: async (workflowId: string, cardId?: string): Promise<NodeInfo[]> => {
     const env = await request<RhEnvelope<NodeInfo[] | { nodeInfoList?: NodeInfo[] }>>(
       '/api/proxy/getWorkflowJson',
-      { method: 'POST', body: json({ workflowId, cardId }), user: true },
+      { method: 'POST', body: json({ workflowId, cardId }), user: true, admin: true },
     );
     const data = unwrapRh(env);
     if (Array.isArray(data)) return data;
@@ -555,6 +556,7 @@ export const proxy = {
       method: 'POST',
       body: json({ workflowId, nodeInfoList, instanceType, cardId, cardTitle, retainSeconds }),
       user: true,
+      admin: true,
     });
     return unwrapRh(env);
   },

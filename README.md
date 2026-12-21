@@ -103,23 +103,38 @@ npm run dev                      # Vite 跑在 5173，proxy /api → 8000
 | `REDIS_PASSWORD` | ⚪ |  |  |
 | `POLLING_INTERVAL` | ⚪ | `3000` | 任務輪詢間隔（毫秒） |
 | `MAX_POLLING_RETRIES` | ⚪ | `200` | 全域輪詢上限（每張卡可在 admin UI 個別覆寫） |
-| `PORT` | ⚪ | `8000` | 服務監聽埠 |
+| `PORT` | ⚪ | `8000` | 服務監聽埠（容器內固定 8080） |
+| `FORWARDED_ALLOW_IPS` | 正式部署必填 | Dockerfile 預設 `127.0.0.1,::1` | uvicorn 信任的反向代理 IP 或 CIDR；正式 Docker Compose 設 `172.18.0.0/16`（或實際代理 IP），禁止 `*` |
 
 ---
 
-## 部署到 Zeabur
+## 部署（Docker Compose / VPS）
 
-```bash
-git push
-```
+正式環境由 `.github/workflows/deploy.yml` 透過 `deploy/deploy-rhapi.sh` 在 VPS 的
+`/opt/apps/bwe` 執行 `docker compose build rhapi`、`docker compose up -d rhapi`。
 
 `Dockerfile` 是 multi-stage：
 
 1. `node:20-alpine` 建 `web/dist`（容器內 `npm ci && npm run build`）
 2. `python:3.12-slim` 安裝後端 deps、複製 `app/` 與 `web/dist`
-3. `uvicorn app.main:app` 啟動
+3. `uvicorn app.main:app --proxy-headers --forwarded-allow-ips=${FORWARDED_ALLOW_IPS:-127.0.0.1,::1}` 啟動
 
-**Zeabur 設定**
+**反向代理與真實 IP（正式環境必做）**
+
+正式 compose 內 rhapi 容器看到的來源是 Docker bridge / 反向代理 IP，不是容器內的
+`127.0.0.1`。請依 `deploy/docker-compose.prod.example.yml` 在正式
+`/opt/apps/bwe/docker-compose.yml` 設定：
+
+- `FORWARDED_ALLOW_IPS=172.18.0.0/16`（或反向代理容器的固定 IP）；**絕對不可設成 `*`**。
+- 固定 compose 網路子網為 `172.18.0.0/16`，並讓反向代理與 rhapi 同網；`8080` 僅綁
+  `127.0.0.1:8080:8080`（或只在內部網路），不可直接對外。
+- compose 的 `environment` 會傳入容器，Dockerfile 的 shell CMD 以
+  `${FORWARDED_ALLOW_IPS:-...}` 展開到 uvicorn `--forwarded-allow-ips`。
+- 上線後送一筆錯誤管理員登入，確認 rhapi log 的「管理員登入失敗（IP：...）」是客戶端
+  真實 IP，而不是反向代理 IP；並在 `.env`／compose 更新實際子網後重啟 rhapi。
+
+**Zeabur（舊筆記，已非正式部署路徑）**
+
 - 在 BWE service 的 **Variables** 頁，從 PostgreSQL / Redis service 的 *Connect* 面板 reference 對應的 host/port/credentials
 - 掛 `/card/` 為 **Persistent Volume**（卡片預覽圖會落到 `/card/covers/`，redeploy 不會消失）
 - 第一次 deploy 後 lifespan 自動跑完所有 migration，建好 `cards` / `users` / `tasks` / `settings` / `_migrations` 表

@@ -1,0 +1,24 @@
+# 正式環境（/opt/apps/bwe/docker-compose.yml）rhapi 反向代理信任設定的參考片段。
+# 將 rhapi 服務的 environment 與 networks 合併進正式 compose，並確認反向代理
+# 容器（或 host docker-proxy）與 rhapi 位於同一個固定子網。
+#
+# FORWARDED_ALLOW_IPS 必須是實際反向代理 IP 或 docker bridge 子網，禁止設成 "*"。
+# rhapi 的 8080 只能綁在 loopback 或僅由內部 proxy 網路存取，不可直接對外開放。
+services:
+  rhapi:
+    build:
+      context: ./rhapi-src
+    container_name: rhapi
+    restart: unless-stopped
+    environment:
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.18.0.0/16}
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - rhapi-proxy
+
+networks:
+  rhapi-proxy:
+    ipam:
+      config:
+        - subnet: 172.18.0.0/16
